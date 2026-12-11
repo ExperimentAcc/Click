@@ -35,10 +35,33 @@ class ModeScroller(context: Context) : View(context) {
     private var downX = 0f
     private var startPosition = 0f
     private var dragging = false
+    private var labelAngle = 0f
+    private var labelAnimator: ValueAnimator? = null
 
     init {
         isClickable = true
         contentDescription = "Photo or video mode"
+    }
+
+    /** Turns the VIDEO / PHOTO words, not the capsule, to stay upright in landscape. */
+    fun rotateLabels(degrees: Float) {
+        labelAnimator?.cancel()
+        labelAnimator = ValueAnimator.ofFloat(labelAngle, degrees).apply {
+            duration = 220
+            interpolator = DecelerateInterpolator()
+            addUpdateListener {
+                labelAngle = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    private fun drawLabel(canvas: Canvas, label: String, cx: Float, baseline: Float, cy: Float) {
+        canvas.save()
+        canvas.rotate(labelAngle, cx, cy)
+        canvas.drawText(label, cx, baseline, text)
+        canvas.restore()
     }
 
     fun setVideo(isVideo: Boolean) {
@@ -72,9 +95,9 @@ class ModeScroller(context: Context) : View(context) {
 
         val baseline = h / 2 - (text.ascent() + text.descent()) / 2
         text.color = if (position < 0.5f) Ui.YELLOW else Ui.WHITE
-        canvas.drawText("VIDEO", pad + segment / 2, baseline, text)
+        drawLabel(canvas, "VIDEO", pad + segment / 2, baseline, h / 2)
         text.color = if (position >= 0.5f) Ui.YELLOW else Ui.WHITE
-        canvas.drawText("PHOTO", pad + segment * 1.5f, baseline, text)
+        drawLabel(canvas, "PHOTO", pad + segment * 1.5f, baseline, h / 2)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {

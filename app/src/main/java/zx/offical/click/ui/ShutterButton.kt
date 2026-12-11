@@ -6,6 +6,8 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.view.View
 import android.view.animation.DecelerateInterpolator
 import zx.offical.click.util.Ui
@@ -28,6 +30,18 @@ class ShutterButton(context: Context) : View(context) {
     private var morph = 0f
     private var animator: ValueAnimator? = null
 
+    /** Hold-to-burst: only active when [holdEnabled] (photo mode). */
+    var holdEnabled = false
+    var onHoldStart: (() -> Unit)? = null
+    var onHoldEnd: (() -> Unit)? = null
+    private var holding = false
+    private val holdRunnable = Runnable {
+        if (holdEnabled && isEnabled) {
+            holding = true
+            onHoldStart?.invoke()
+        }
+    }
+
     init {
         isClickable = true
         isFocusable = true
@@ -49,6 +63,29 @@ class ShutterButton(context: Context) : View(context) {
             start()
         }
         invalidate()
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                holding = false
+                if (holdEnabled) {
+                    postDelayed(holdRunnable, ViewConfiguration.getLongPressTimeout().toLong())
+                }
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                removeCallbacks(holdRunnable)
+                if (holding) {
+                    holding = false
+                    isPressed = false
+                    onHoldEnd?.invoke()
+                    // The release ends the burst; it must not also count as a tap.
+                    return true
+                }
+            }
+        }
+        return super.onTouchEvent(event)
     }
 
     override fun drawableStateChanged() {

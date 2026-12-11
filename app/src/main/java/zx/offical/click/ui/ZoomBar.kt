@@ -16,6 +16,7 @@ class ZoomBar(context: Context) : LinearLayout(context) {
     var onPick: ((Float) -> Unit)? = null
 
     private var stops = emptyList<Float>()
+    private var labelRotation = 0f
 
     init {
         orientation = HORIZONTAL
@@ -24,6 +25,14 @@ class ZoomBar(context: Context) : LinearLayout(context) {
         val pad = Ui.dp(context, 4)
         setPadding(pad, pad, pad, pad)
         visibility = INVISIBLE
+    }
+
+    /** Turns the labels (not the capsule) so they stay upright in landscape. */
+    fun rotateLabels(degrees: Float) {
+        labelRotation = degrees
+        for (i in 0 until childCount) {
+            getChildAt(i).animate().rotation(degrees).setDuration(220).start()
+        }
     }
 
     fun update(min: Float, max: Float, current: Float) {
@@ -61,6 +70,7 @@ class ZoomBar(context: Context) : LinearLayout(context) {
         removeAllViews()
         wanted.forEach { stop ->
             val chip = TextView(context).apply {
+                rotation = labelRotation
                 gravity = Gravity.CENTER
                 textSize = 12f
                 typeface = Typeface.DEFAULT_BOLD

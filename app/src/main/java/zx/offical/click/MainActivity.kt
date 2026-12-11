@@ -40,6 +40,8 @@ import java.util.concurrent.Executors
 import zx.offical.click.camera.Aspect
 import zx.offical.click.camera.CameraConfig
 import zx.offical.click.camera.CameraEngine
+import zx.offical.click.camera.Stabilization
+import zx.offical.click.camera.WhiteBalance
 import zx.offical.click.media.MediaRepo
 import zx.offical.click.ui.CameraScreen
 import zx.offical.click.ui.Setting
@@ -70,13 +72,18 @@ class MainActivity : Activity(), LifecycleOwner {
     private var front = false
     private var photoFlash = ImageCapture.FLASH_MODE_OFF
     private var torch = false
-    private var iso: Int? = null
     private var zoom = 1f
     private var capturing = false
     private var recording: Recording? = null
     private var countdownLeft = 0
     private var lastMedia: Uri? = null
     private var askedMicrophone = false
+    private var paused = false
+
+    // Burst (hold the shutter in photo mode)
+    private var burstActive = false
+    private var burstCount = 0
+    private var burstLast: Uri? = null
 
     // Saved preferences
     private var aspect = Aspect.FOUR_THREE
@@ -86,6 +93,8 @@ class MainActivity : Activity(), LifecycleOwner {
     private var grid = false
     private var mirrorSelfie = true
     private var fastShutter = false
+    private var muted = false
+    private var stabilization = Stabilization.OFF
 
     // Set when another app asked us for a photo or video.
     private var imageRequest = false
@@ -141,6 +150,7 @@ class MainActivity : Activity(), LifecycleOwner {
     override fun onPause() {
         orientation.disable()
         cancelCountdown()
+        endBurst()
         stopRecording()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         super.onPause()
@@ -228,6 +238,19 @@ class MainActivity : Activity(), LifecycleOwner {
         screen.overlay.onPinch = { engine.zoomBy(it) }
         screen.overlay.onFocus = { x, y -> engine.focusAt(x, y) }
         screen.overlay.onExposure = { engine.setExposure(it) }
+        screen.overlay.onLock = { x, y ->
+            val ok = engine.lockAeAf(x, y)
+            if (ok) showLockPill(true)
+            ok
+        }
+        screen.overlay.onUnlock = {
+            engine.unlockAeAf()
+            showLockPill(false)
+        }
+        screen.pauseButton.setOnClickListener { togglePause() }
+        screen.muteButton.setOnClickListener { toggleMute() }
+        screen.shutter.onHoldStart = { startBurst() }
+        screen.shutter.onHoldEnd = { endBurst() }
         screen.previewView.previewStreamState.observe(
             this,
             Observer<PreviewView.StreamState> {
@@ -256,7 +279,7 @@ class MainActivity : Activity(), LifecycleOwner {
     }
 
     private fun currentConfig() =
-        CameraConfig(video, front, aspect, quality, fps, mirrorSelfie, fastShutter)
+        CameraConfig(video, front, aspect, quality, fps, mirrorSelfie, fastShutter, stabilization)
 
     private fun rebind() {
         if (recording != null || !MediaRepo.hasCamera(this)) return
@@ -285,11 +308,14 @@ class MainActivity : Activity(), LifecycleOwner {
         }
         if (video && fps !in engine.supportedFps(front)) fps = 30
 
+        // The engine drops stabilization if this device refused it.
+        if (stabilization != engine.stabilization) stabilization = engine.stabilization
         engine.setZoom(wantedZoom)
         engine.setTorch(video && torch)
         engine.imageCapture?.flashMode = hardwareFlashMode()
-        if (iso != null) engine.setIso(iso)
+        engine.applyControls()
         screen.overlay.reset(engine.exposureRange())
+        showLockPill(false)
         updateModeUi()
         // Safety net in case the stream state never changes.
         handler.postDelayed({ revealViewfinder() }, 900)
@@ -308,6 +334,9 @@ class MainActivity : Activity(), LifecycleOwner {
         }
         screen.videoBadge.visibility = if (video && recording == null) View.VISIBLE else View.GONE
         screen.videoBadge.text = "${qualityName(quality)}  ·  $fps"
+        screen.muteButton.visibility = if (video) View.VISIBLE else View.GONE
+        updateMuteButton()
+        screen.shutter.holdEnabled = !video && !imageRequest && !videoRequest
         updateFlashButton()
     }
 
@@ -340,7 +369,8 @@ class MainActivity : Activity(), LifecycleOwner {
         front = !front
         zoom = 1f
         torch = false
-        iso = null
+        engine.iso = null
+        engine.shutterNs = null
         rebind()
     }
 
@@ -495,6 +525,7 @@ class MainActivity : Activity(), LifecycleOwner {
                     Log.e(TAG, "Photo capture failed", exception)
                     stream?.close()
                     finishCapture()
+                    endBurst()
                     toast("Couldn't take the photo")
                 }
             })
@@ -502,6 +533,7 @@ class MainActivity : Activity(), LifecycleOwner {
             Log.e(TAG, "Photo capture failed", e)
             stream?.close()
             finishCapture()
+            endBurst()
             toast("Couldn't take the photo")
         }
     }
@@ -513,6 +545,14 @@ class MainActivity : Activity(), LifecycleOwner {
     }
 
     private fun onPhotoSaved(uri: Uri?) {
+        if (burstActive) {
+            burstCount++
+            burstLast = uri
+            showBurstCounter()
+            Ui.tick(screen.shutter)
+            handler.post { burstShot() }
+            return
+        }
         if (!imageRequest) {
             uri?.let { showThumbnail(it) }
             return
@@ -578,12 +618,19 @@ class MainActivity : Activity(), LifecycleOwner {
                     is VideoRecordEvent.Status -> screen.recordTimer.text =
                         formatDuration(event.recordingStats.recordedDurationNanos)
 
+                    is VideoRecordEvent.Pause -> setPaused(true)
+
+                    is VideoRecordEvent.Resume -> setPaused(false)
+
                     is VideoRecordEvent.Finalize -> {
                         file?.close()
                         onRecordingFinished(event, target)
                     }
                 }
             }
+            // Honour the mic toggle from the first frame.
+            if (muted) recording?.mute(true)
+            setPaused(false)
             screen.recordTimer.text = formatDuration(0)
             screen.recordTimer.visibility = View.VISIBLE
             screen.shutter.setState(ShutterButton.State.RECORDING)
@@ -604,6 +651,7 @@ class MainActivity : Activity(), LifecycleOwner {
 
     private fun onRecordingFinished(event: VideoRecordEvent.Finalize, target: Uri?) {
         recording = null
+        setPaused(false)
         screen.shutter.isEnabled = true
         screen.recordTimer.visibility = View.GONE
         setRecordingControls(false)
@@ -640,7 +688,107 @@ class MainActivity : Activity(), LifecycleOwner {
             screen.modeScroller.visibility = visibility
             screen.thumbnail.visibility = visibility
         }
+        screen.pauseButton.visibility = if (active) View.VISIBLE else View.GONE
         if (active) screen.videoBadge.visibility = View.GONE
+    }
+
+    // ------------------------------------------------------- Pause / mute / lock
+
+    private fun togglePause() {
+        val active = recording ?: return
+        Ui.tick(screen.pauseButton)
+        if (paused) active.resume() else active.pause()
+    }
+
+    /** Reflects a paused recording on the timer pill and the pause button. */
+    private fun setPaused(value: Boolean) {
+        paused = value
+        screen.pauseButton.setImageResource(if (value) R.drawable.ic_play else R.drawable.ic_pause)
+        screen.pauseButton.contentDescription = if (value) "Resume recording" else "Pause recording"
+        screen.recordTimer.background = Ui.glass(this, 10, if (value) Ui.YELLOW else Ui.RED)
+        screen.recordTimer.setTextColor(if (value) Ui.BLACK else Ui.WHITE)
+    }
+
+    private fun toggleMute() {
+        muted = !muted
+        recording?.mute(muted)
+        if (!muted && !MediaRepo.hasMicrophone(this)) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_MICROPHONE)
+        }
+        Ui.tick(screen.muteButton)
+        updateMuteButton()
+        savePreferences()
+    }
+
+    private fun updateMuteButton() {
+        screen.muteButton.setImageResource(if (muted) R.drawable.ic_mic_off else R.drawable.ic_mic)
+        screen.muteButton.contentDescription = if (muted) "Unmute microphone" else "Mute microphone"
+    }
+
+    private fun showLockPill(show: Boolean) {
+        val pill = screen.lockPill
+        pill.animate().cancel()
+        if (show) {
+            pill.alpha = 0f
+            pill.visibility = View.VISIBLE
+            pill.animate().alpha(1f).setDuration(160).start()
+        } else {
+            pill.visibility = View.GONE
+        }
+    }
+
+    // -------------------------------------------------------------------- Burst
+
+    /** Hold the shutter in photo mode: shoot back to back until released. */
+    private fun startBurst() {
+        if (video || imageRequest || videoRequest || recording != null || capturing ||
+            countdownLeft > 0 || !engine.isReady || burstActive
+        ) return
+        if (!MediaRepo.canSave(this)) {
+            requestPermissions(
+                arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQUEST_STORAGE
+            )
+            return
+        }
+        burstActive = true
+        burstCount = 0
+        burstLast = null
+        // Flash can't recharge fast enough for rapid fire.
+        engine.imageCapture?.flashMode = ImageCapture.FLASH_MODE_OFF
+        Ui.confirm(screen.shutter)
+        showBurstCounter()
+        burstShot()
+    }
+
+    private fun burstShot() {
+        if (!burstActive) return
+        if (burstCount >= MAX_BURST) {
+            endBurst()
+            return
+        }
+        if (capturing) {
+            handler.postDelayed({ burstShot() }, 20)
+            return
+        }
+        capturing = true
+        blink()
+        savePhoto()
+    }
+
+    private fun showBurstCounter() {
+        screen.recordTimer.text = "BURST  $burstCount"
+        screen.recordTimer.visibility = View.VISIBLE
+    }
+
+    private fun endBurst() {
+        if (!burstActive) return
+        burstActive = false
+        screen.recordTimer.visibility = View.GONE
+        engine.imageCapture?.flashMode = hardwareFlashMode()
+        val last = burstLast
+        if (burstCount > 0) toast("Burst: $burstCount photos")
+        // A shot still being saved updates the thumbnail itself.
+        if (last != null && !capturing) showThumbnail(last)
     }
 
     private fun formatDuration(nanos: Long): String {
@@ -756,13 +904,51 @@ class MainActivity : Activity(), LifecycleOwner {
                 if (mirrorSelfie) 0 else 1
             ) { applySetting(needsRebind = video) { mirrorSelfie = it == 0 } }
         }
+        if (video) {
+            list += Setting("Microphone", listOf("On", "Muted"), if (muted) 1 else 0) {
+                applySetting(needsRebind = false) {
+                    muted = it == 1
+                    updateMuteButton()
+                }
+            }
+            val modes = engine.stabilizationModes(front)
+            if (modes.size > 1) {
+                list += Setting(
+                    "Video stabilization", modes.map { it.label }, modes.indexOf(stabilization)
+                ) { applySetting { stabilization = modes[it] } }
+            }
+        }
+
         val stops = engine.isoStops()
         if (stops.isNotEmpty()) {
-            val selected = iso?.let { stops.indexOf(it) + 1 } ?: 0
+            val selected = engine.iso?.let { stops.indexOf(it) + 1 } ?: 0
             list += Setting("ISO", listOf("Auto") + stops.map { "$it" }, selected) {
                 applySetting(needsRebind = false) {
-                    iso = if (it == 0) null else stops[it - 1]
-                    engine.setIso(iso)
+                    engine.iso = if (it == 0) null else stops[it - 1]
+                    engine.applyControls()
+                }
+            }
+        }
+        // Videos can't expose longer than one frame, so cap the list by frame rate.
+        val shutters = engine.shutterStops(if (video) 1_000_000_000L / fps else Long.MAX_VALUE)
+        if (shutters.isNotEmpty()) {
+            val selected = shutters.indexOfFirst { it.second == engine.shutterNs } + 1
+            list += Setting("Shutter speed", listOf("Auto") + shutters.map { it.first }, selected) {
+                applySetting(needsRebind = false) {
+                    engine.shutterNs = if (it == 0) null else shutters[it - 1].second
+                    engine.applyControls()
+                }
+            }
+        }
+        val balances = engine.whiteBalanceModes()
+        if (balances.size > 1) {
+            list += Setting(
+                "White balance", balances.map { it.label },
+                balances.indexOf(engine.whiteBalance).coerceAtLeast(0)
+            ) {
+                applySetting(needsRebind = false) {
+                    engine.whiteBalance = balances[it]
+                    engine.applyControls()
                 }
             }
         }
@@ -785,6 +971,9 @@ class MainActivity : Activity(), LifecycleOwner {
         grid = prefs.getBoolean("grid", false)
         mirrorSelfie = prefs.getBoolean("mirror", true)
         fastShutter = prefs.getBoolean("fast", false)
+        muted = prefs.getBoolean("muted", false)
+        stabilization = Stabilization.values()
+            .getOrElse(prefs.getInt("stabilization", 0)) { Stabilization.OFF }
     }
 
     private fun savePreferences() {
@@ -796,6 +985,8 @@ class MainActivity : Activity(), LifecycleOwner {
             .putBoolean("grid", grid)
             .putBoolean("mirror", mirrorSelfie)
             .putBoolean("fast", fastShutter)
+            .putBoolean("muted", muted)
+            .putInt("stabilization", stabilization.ordinal)
             .apply()
     }
 
@@ -836,6 +1027,8 @@ class MainActivity : Activity(), LifecycleOwner {
             else -> 0f
         }
         screen.rotatingViews.forEach { it.animate().rotation(angle).setDuration(220).start() }
+        screen.zoomBar.rotateLabels(angle)
+        screen.modeScroller.rotateLabels(angle)
     }
 
     private fun toast(message: String) {
@@ -848,5 +1041,6 @@ class MainActivity : Activity(), LifecycleOwner {
         const val REQUEST_MICROPHONE = 1002
         const val REQUEST_ALBUM = 1003
         const val REQUEST_STORAGE = 1004
+        const val MAX_BURST = 100
     }
 }

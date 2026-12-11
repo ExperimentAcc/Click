@@ -70,6 +70,25 @@ class CameraScreen(context: Context) : FrameLayout(context) {
         }
         clipToOutline = true
     }
+    /** Pause / resume, shown next to the shutter only while recording. */
+    val pauseButton = iconButton(R.drawable.ic_pause, "Pause recording").apply {
+        background = Ui.glass(context, 26)
+        visibility = GONE
+    }
+    /** Microphone mute, available in video mode before and during recording. */
+    val muteButton = iconButton(R.drawable.ic_mic, "Mute microphone").apply {
+        background = Ui.glass(context, 26)
+        visibility = GONE
+    }
+    /** Yellow "AE/AF LOCK" pill shown while exposure and focus are locked. */
+    val lockPill = label(12f).apply {
+        text = "AE/AF LOCK"
+        setTextColor(Ui.BLACK)
+        letterSpacing = 0.08f
+        background = Ui.glass(context, 14, Ui.YELLOW)
+        setPadding(dp(12), dp(5), dp(12), dp(5))
+        visibility = GONE
+    }
     val flipButton = iconButton(R.drawable.ic_camera_flip, "Switch camera").apply {
         background = Ui.glass(context, 26)
     }
@@ -98,7 +117,10 @@ class CameraScreen(context: Context) : FrameLayout(context) {
 
     /** Icons and labels that turn to stay upright when the phone is rotated. */
     val rotatingViews: List<View> =
-        listOf(flashButton, settingsButton, thumbnail, flipButton, countdown)
+        listOf(
+            flashButton, settingsButton, thumbnail, flipButton, countdown,
+            recordTimer, pauseButton, muteButton, lockPill
+        )
 
     private var insetTop = 0
     private var insetBottom = 0
@@ -120,6 +142,11 @@ class CameraScreen(context: Context) : FrameLayout(context) {
         addView(thumbnail, anchored(Gravity.BOTTOM or Gravity.START, dp(52), dp(52)))
         addView(modeScroller, anchored(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, dp(172), dp(46)))
         addView(flipButton, anchored(Gravity.BOTTOM or Gravity.END, dp(52), dp(52)))
+        addView(pauseButton, anchored(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, dp(52), dp(52)))
+        addView(muteButton, anchored(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, dp(52), dp(52)))
+        addView(lockPill, anchored(Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        pauseButton.translationX = -dp(88).toFloat()
+        muteButton.translationX = dp(88).toFloat()
         addView(countdown, anchored(Gravity.CENTER))
         addView(permissionPanel, match())
         addView(sheet, match())
@@ -184,6 +211,9 @@ class CameraScreen(context: Context) : FrameLayout(context) {
         place(flipButton, bottom = row, end = dp(28))
         place(modeScroller, bottom = row + dp(3))
         place(shutter, bottom = row + dp(74))
+        place(pauseButton, bottom = row + dp(88))
+        place(muteButton, bottom = row + dp(88))
+        place(lockPill, top = insetTop + dp(78))
         place(zoomBar, bottom = row + dp(170))
     }
 

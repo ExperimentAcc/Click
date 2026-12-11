@@ -23,6 +23,15 @@ class FocusOverlay(context: Context) : View(context) {
     var onPinch: ((factor: Float) -> Unit)? = null
     var onSwipe: ((toVideo: Boolean) -> Unit)? = null
 
+    /** Long press: lock AE/AF at the point. Return false if the camera can't. */
+    var onLock: ((x: Float, y: Float) -> Boolean)? = null
+    /** A tap while locked releases the lock. */
+    var onUnlock: (() -> Unit)? = null
+
+    /** True while exposure and focus are locked by a long press. */
+    var locked = false
+        private set
+
     var showGrid = false
         set(value) {
             field = value
@@ -44,12 +53,27 @@ class FocusOverlay(context: Context) : View(context) {
         invalidate()
     }
 
-    private enum class Gesture { NONE, EXPOSURE, SWIPE, PINCH }
+    private enum class Gesture { NONE, EXPOSURE, SWIPE, PINCH, LOCK }
 
     private var gesture = Gesture.NONE
     private var downX = 0f
     private var downY = 0f
     private var startIndex = 0
+
+    private val longPress = Runnable {
+        if (gesture == Gesture.NONE) {
+            if (onLock?.invoke(downX, downY) == true) {
+                gesture = Gesture.LOCK
+                locked = true
+                focusX = downX
+                focusY = downY
+                focusVisible = true
+                removeCallbacks(hideFocus)
+                Ui.confirm(this)
+                invalidate()
+            }
+        }
+    }
 
     private val pinch = ScaleGestureDetector(
         context,
@@ -70,7 +94,17 @@ class FocusOverlay(context: Context) : View(context) {
         exposureRange = range
         exposureIndex = 0.coerceIn(range.first, range.last)
         removeCallbacks(hideFocus)
+        removeCallbacks(longPress)
+        locked = false
         hideFocus.run()
+    }
+
+    /** Drops the lock without notifying the owner (it already knows). */
+    fun clearLock() {
+        if (!locked) return
+        locked = false
+        scheduleHide()
+        invalidate()
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -81,17 +115,23 @@ class FocusOverlay(context: Context) : View(context) {
                 downX = event.x
                 downY = event.y
                 startIndex = exposureIndex
+                removeCallbacks(longPress)
+                postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong())
             }
 
-            MotionEvent.ACTION_POINTER_DOWN -> gesture = Gesture.PINCH
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                removeCallbacks(longPress)
+                gesture = Gesture.PINCH
+            }
 
             MotionEvent.ACTION_MOVE -> {
                 val dx = event.x - downX
                 val dy = event.y - downY
                 if (gesture == Gesture.NONE && hypot(dx, dy) > slop) {
+                    removeCallbacks(longPress)
                     gesture = if (abs(dy) > abs(dx)) Gesture.EXPOSURE else Gesture.SWIPE
                 }
-                if (gesture == Gesture.EXPOSURE && focusVisible && exposureRange.last > exposureRange.first) {
+                if (gesture == Gesture.EXPOSURE && focusVisible && !locked && exposureRange.last > exposureRange.first) {
                     val span = exposureRange.last - exposureRange.first
                     val index = (startIndex - dy / Ui.dp(context, 220) * span)
                         .roundToInt()
@@ -106,17 +146,27 @@ class FocusOverlay(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_UP -> {
-                if (gesture == Gesture.NONE) {
+                removeCallbacks(longPress)
+                if (gesture == Gesture.LOCK) {
+                    // Keep the square on screen: the lock stays until the next tap.
+                } else if (gesture == Gesture.NONE) {
                     performClick()
+                    if (locked) {
+                        locked = false
+                        onUnlock?.invoke()
+                    }
                     showFocus(event.x, event.y)
                 } else if (gesture == Gesture.SWIPE && abs(event.x - downX) > Ui.dp(context, 70)) {
                     onSwipe?.invoke(event.x > downX)
-                } else if (focusVisible) {
+                } else if (focusVisible && !locked) {
                     scheduleHide()
                 }
             }
 
-            MotionEvent.ACTION_CANCEL -> if (focusVisible) scheduleHide()
+            MotionEvent.ACTION_CANCEL -> {
+                removeCallbacks(longPress)
+                if (focusVisible && !locked) scheduleHide()
+            }
         }
         return true
     }
@@ -137,6 +187,7 @@ class FocusOverlay(context: Context) : View(context) {
 
     private fun scheduleHide() {
         removeCallbacks(hideFocus)
+        if (locked) return
         postDelayed(hideFocus, 3500)
     }
 
@@ -158,7 +209,7 @@ class FocusOverlay(context: Context) : View(context) {
         line.strokeWidth = Ui.dp(context, 1.5f).toFloat()
         canvas.drawRect(focusX - half, focusY - half, focusX + half, focusY + half, line)
 
-        if (exposureRange.last <= exposureRange.first) return
+        if (locked || exposureRange.last <= exposureRange.first) return
         // Slider sits beside the square, flipping sides near the right edge.
         val gap = half + Ui.dp(context, 20)
         val x = if (focusX + gap + half < width) focusX + gap else focusX - gap

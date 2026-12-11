@@ -11,8 +11,8 @@ android {
         applicationId = "zx.offical.click"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
     }
 
     // Signing: credentials come from environment variables, never from the repo.
